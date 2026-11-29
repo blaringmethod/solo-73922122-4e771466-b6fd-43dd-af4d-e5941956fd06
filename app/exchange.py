@@ -1,4 +1,4 @@
-"""换地规则本体：纯函数 + 一次事务内的校验与落库。
+"""换地规则本体：纯函数 + 乐观核对与落库。
 
 规则约定
 --------
@@ -11,12 +11,16 @@
   互不重叠，办理成功后互相易主。
 * 办结后必须同时满足：每组从自家园门出发，只经过本组地块的四邻格子
   （共边相邻），能走遍本组每一个格子。
-* 每单在“落库瞬间”的已提交状态上判定；其他单即使换的是别的格子，
-  也会改变连通性，因此必须重新做全图遍历，不能缓存连通结果。
+* 办结分两步：先在只读快照上做耗时的全图走通检查（期间不阻塞植株登记
+  与其他换地单）；再在短小的写事务里重新读取最新已提交状态判定。写事务
+  内的判定就是最终结论——通过则在同一事务里换主并记单，退回则只记单不
+  改地界。若两张单核对期间互相改动了地界、重建了园地，或重建后版本号
+  恰好相同，都以写事务内读到的当前园门、地界和植株登记为准重新判定。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections import deque
@@ -59,6 +63,45 @@ def load_state(conn: sqlite3.Connection) -> GardenState:
         owner=owner,
         plants=plants,
     )
+
+
+def _identity_parts(state: GardenState) -> list[str]:
+    return [
+        str(state.width),
+        str(state.height),
+        str(state.version),
+        json.dumps(sorted(state.gates.items())),
+        json.dumps(sorted(state.owner.items())),
+        json.dumps(sorted(state.plants.items())),
+    ]
+
+
+def state_identity(conn: sqlite3.Connection, state: GardenState) -> str:
+    """状态指纹（SHA-256 摘要）：园地尺寸/版本、园门、逐格归属与植株。
+
+    用于判断“核对用的快照在落库前有没有变过”。逐格比较：另一张单即使
+    只换了别处的格子，归属表也会不同，从而触发按当前状态重新判定；重建
+    园地后版本号纵使恰好相同，园门、逐格归属或植株不同也同样能识别。
+    调用方应传入与本连接同一快照读出的 `state`，不要拿旧快照来比对。
+    """
+    return hashlib.sha256(
+        "|".join(_identity_parts(state)).encode("utf-8")
+    ).hexdigest()
+
+
+def evaluate_in_snapshot(
+    conn: sqlite3.Connection,
+    cells_from_a: list[tuple[int, int]],
+    cells_from_b: list[tuple[int, int]],
+) -> tuple[str, list[str]]:
+    """只读快照里读取状态、做全图核对并返回（状态指纹，退回原因）。
+
+    核对结果本身不是最终结论，只用于尽早做耗时检查；落库时会在写事务内
+    按当前状态重新判定。指纹供落库前比对“快照是否仍是最新状态”。
+    """
+    state = load_state(conn)
+    reasons = evaluate_order(state, cells_from_a, cells_from_b)
+    return state_identity(conn, state), reasons
 
 
 def _check_positions(
@@ -227,10 +270,17 @@ def apply_exchange(
     cells_from_b: list[tuple[int, int]],
     note: Optional[str] = None,
 ) -> dict:
-    """在调用方开启的写事务内：重新判定，通过则易主并记录订单。"""
+    """在调用方开启的写事务内，按本事务读到的 `state` 判定并落库。
+
+    判定通过则换主格位、递增园地版本、写入订单，三者同一事务提交；退回
+    则只写 `rejected` 订单，不动地界、不递增版本。调用方须保证 `state`
+    与本事务内的已提交状态一致（`create_exchange` 用 `state_identity`
+    做这件事），不一致就整单重来而不是落入这份状态。
+    """
     reasons = evaluate_order(state, cells_from_a, cells_from_b)
     status = "rejected" if reasons else "accepted"
     transferred: list[dict] = []
+    stored_version = state.version
     if status == "accepted":
         for pos in cells_from_a:
             conn.execute(
@@ -243,6 +293,7 @@ def apply_exchange(
             )
             transferred.append({"x": pos[0], "y": pos[1], "from": "B", "to": "A"})
         conn.execute("UPDATE garden SET version = version + 1 WHERE id = 1")
+        stored_version = state.version + 1
     cur = conn.execute(
         """
         INSERT INTO orders
@@ -257,7 +308,7 @@ def apply_exchange(
             json.dumps(transferred, ensure_ascii=False),
             json.dumps(reasons, ensure_ascii=False),
             note,
-            state.version,
+            stored_version,
         ),
     )
     return {
@@ -265,7 +316,7 @@ def apply_exchange(
         "status": status,
         "transferred": transferred,
         "reasons": reasons,
-        "state_version": state.version,
+        "state_version": stored_version,
     }
 
 

@@ -15,16 +15,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-
-@pytest.fixture()
-def client(tmp_path, monkeypatch):
-    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test.db"))
-    from app import db, main
-
-    importlib.reload(db)
-    importlib.reload(main)
-    with TestClient(main.app) as c:
-        yield c
+# 夹具见 tests/conftest.py：client 使用独立临时库，并在每个用例后关闭。
 
 
 # 演示园地 10×6：x<=4 属 A（29 格），x>=5 属 B（29 格），

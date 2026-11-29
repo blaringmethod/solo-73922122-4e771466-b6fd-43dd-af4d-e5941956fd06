@@ -1,7 +1,8 @@
 """FastAPI 入口：社区菜园换地 API。
 
-交互式文档：启动后访问 /docs。所有业务判定都在 SQLite 写事务内基于
-已提交状态完成，因此换地核对期间仍可登记植株或提交其他换地单。
+交互式文档：启动后访问 /docs。换地单的耗时核对在只读快照里完成，不阻塞
+植株登记和其他换地单落库；最终判定与换主、记单在同一个短写事务里完成，
+以落库瞬间的园门位置、地界和植株登记为准。
 """
 
 from __future__ import annotations
@@ -19,15 +20,17 @@ from . import db
 from .exchange import (
     GROUPS,
     GardenState,
+    _reachable,
     apply_exchange,
+    evaluate_in_snapshot,
     evaluate_order,
     load_state,
-    _reachable,
+    state_identity,
 )
 
 MAX_SIDE = 200
-
-
+# 核对快照与落库之间状态被改动时，按当前状态重新核对的最多轮数。
+EXCHANGE_ATTEMPTS = 5
 # --------------------------------------------------------------------------
 # 请求 / 响应模型
 # --------------------------------------------------------------------------
@@ -176,8 +179,9 @@ app = FastAPI(
         "两块相邻菜园换地。园地是至多 200×200 的格子，每格归属 A/B 或公共；"
         "两组各有园门格。换地单须由两组交出等量格位；园门格、种有多年生植株的格位、"
         "不属于交出方的格位不能换。办结后每组必须能从自家园门，只经本组共边相邻格，"
-        "走到本组每一格。每单按落库瞬间的地界和植株登记判定，其他换地单改动任何"
-        "格位都会重新做全图走通检查。"
+        "走到本组每一格。耗时的走通核对在只读快照上完成，期间植株登记与其他"
+        "换地单可先落库；最终判定、换主和记单在同一写事务内以落库瞬间的园门、"
+        "地界和植株登记为准。"
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -453,15 +457,40 @@ def create_exchange(body: ExchangeCreate):
     cells_a = [(c.x, c.y) for c in body.cells_from_a]
     cells_b = [(c.x, c.y) for c in body.cells_from_b]
 
-    with db.transaction() as conn:
-        garden = conn.execute("SELECT 1 FROM garden WHERE id = 1").fetchone()
-        if garden is None:
+    # 第一步：只读快照上做全图走通检查。只读事务不取写锁，核对期间植株
+    # 登记和其他换地单可以照常落库，不会被一张慢单挡住。核对结果不作为
+    # 最终结论，只用来尽早暴露明显的退回原因。
+    with db.snapshot() as conn:
+        if conn.execute("SELECT 1 FROM garden WHERE id = 1").fetchone() is None:
             raise HTTPException(404, "园地尚未建立")
-        # 关键：写锁内读取最新已提交地界与植株登记，再做全图走通检查。
-        state = load_state(conn)
-        result = apply_exchange(conn, state, cells_a, cells_b, body.note)
+        expected, _ = evaluate_in_snapshot(conn, cells_a, cells_b)
 
-    return ExchangeResult(**result)
+    # 第二步：短写事务内以落库瞬间的状态为准。核对与落库的空档里若状态
+    # 变了（另一张单换了别处、重建园地、或版本号相同但园门/地界/植株不同），
+    # 回滚不记订单，按当前状态重新核对重试；状态未变则在写事务内重新
+    # 读取当前状态再完整判定一次，判定、换主、记单同一事务提交。
+    for _ in range(EXCHANGE_ATTEMPTS):
+        with db.transaction() as conn:
+            if conn.execute("SELECT 1 FROM garden WHERE id = 1").fetchone() is None:
+                raise HTTPException(404, "园地尚未建立")
+            state = load_state(conn)
+            current = state_identity(conn, state)
+            if current != expected:
+                stale = True
+            else:
+                stale = False
+                result = apply_exchange(
+                    conn, state, cells_a, cells_b, body.note
+                )
+        if not stale:
+            return ExchangeResult(**result)
+        with db.snapshot() as conn:
+            expected, _ = evaluate_in_snapshot(conn, cells_a, cells_b)
+
+    raise HTTPException(
+        status_code=409,
+        detail="换地单核对期间状态持续变化，未能办结；本次未改归属也未记订单，请重试。",
+    )
 
 
 def _order_row(row: sqlite3.Row) -> dict:
@@ -519,11 +548,8 @@ def get_exchange(order_id: int):
 def preview_exchange(body: ExchangeCreate):
     cells_a = [(c.x, c.y) for c in body.cells_from_a]
     cells_b = [(c.x, c.y) for c in body.cells_from_b]
-    conn = db.connect()
-    try:
+    with db.snapshot() as conn:
         state = load_state(conn)
-    finally:
-        conn.close()
     reasons = evaluate_order(state, cells_a, cells_b)
     return {
         "would_accept": not reasons,

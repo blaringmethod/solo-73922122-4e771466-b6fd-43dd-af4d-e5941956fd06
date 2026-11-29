@@ -77,12 +77,33 @@ def connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def transaction() -> Iterator[sqlite3.Connection]:
-    """写事务：立即取得写锁，保证“校验 + 落库”看到同一份最新地界。
+def snapshot() -> Iterator[sqlite3.Connection]:
+    """只读快照：用延迟事务让多条 SELECT 看到同一个已提交状态。
 
-    并发提交的植株登记、其他换地单会在 busy_timeout 内排队，而不会读到
-    半成品的中间状态。校验就在写事务内完成，因此判定依据严格是落库瞬间
-    已提交的地界和植株登记。
+    读事务不取写锁（WAL 模式下也不阻塞其他写事务），因此可以在事务外做
+    耗时的走通检查，同时让并发的植株登记、其他换地单先行落库。
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    """写事务：立即取得写锁，保证“比对 + 落库”看到同一份最新地界。
+
+    写事务应保持短小：只做状态比对、归属更新和订单插入，耗时的走通检查
+    在事务之外完成。并发写操作按 SQLite 写锁排队，不会读到半成品。
     """
     conn = connect()
     try:
